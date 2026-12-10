@@ -203,6 +203,8 @@ function applyAnimSpeed(speed) {
 
 /** 重启期间禁止并发的 ensureHelper，否则两次启动会互相把对方杀掉 */
 let restarting = false;
+/** 延迟关闭句柄：宿主 unload→load 往复时用它避免桌宠重启 */
+let shutdownTimer = null;
 
 function restartHelper() {
   restarting = true;
@@ -683,6 +685,10 @@ async function startSettingsPage() {
 }
 
 async function onLoad() {
+  // 宿主在「第一次对话」时会把插件 unload→load 走一遍（要往 agent 进程注入扩展）。
+  // 关键：卸载和加载可能是两个不同的模块实例，模块级变量不共享，
+  // 所以「要不要杀桌宠」这件事用 stateDir() 下的标记文件传话。
+  claimReloadMarker();
   try {
     const config = readConfig();
     if (config.enabled === false) {
@@ -786,20 +792,39 @@ async function onUnload() {
   }
   if (child) {
     const target = child;
-    try {
-      send({ kind: "shutdown", reason: "plugin-unload" });
-    } catch {
-      /* ignore */
-    }
-    try {
-      target.stdin.end();
-    } catch {
-      /* ignore */
-    }
-    // 必须同步杀掉并连进程树一起杀：PyInstaller onefile 有父+子两个进程，
-    // 只 kill 父进程会留下子进程继续占用 7799，下次启动就检测成“已有实例”。
-    killTree(target);
-    child = null;
+    // 不要在这里立刻杀进程：宿主首次对话时会 unload→load 走一遍，
+    // 立刻杀会让桌宠闪一下重载（用户看到的就是「又加载了一遍」）。
+    // 卸载和加载可能是不同模块实例，所以用标记文件传话，而不是模块变量。
+    markUnloading();
+    if (shutdownTimer) clearTimeout(shutdownTimer);
+    shutdownTimer = setTimeout(() => {
+      shutdownTimer = null;
+      // 标记已被 onLoad 认领（删掉）＝这次只是重载，桌宠留着继续用
+      if (!isUnloadingMarked()) return;
+      clearUnloadingMark();
+      if (child !== target) return; // 已被新实例接管
+      try {
+        target.stdin.write(
+          JSON.stringify({
+            protocolVersion: 1,
+            timestamp: Date.now(),
+            kind: "shutdown",
+            reason: "plugin-unload",
+          }) + "\n",
+        );
+        target.stdin.end();
+      } catch {
+        /* ignore */
+      }
+      // 必须连进程树一起杀：PyInstaller onefile 有父+子两个进程，
+      // 只 kill 父进程会留下子进程继续占用 7799，下次启动就检测成“已有实例”。
+      killTree(target);
+      child = null;
+      ready = false;
+      starting = false;
+    }, 700);
+    shutdownTimer.unref?.();
+  } else {
     ready = false;
     starting = false;
   }
@@ -835,4 +860,50 @@ function cleanStaleRuntimeDirs(tmp) {
   if (removed > 0) log("info", `清理了 ${removed} 个 PyInstaller 残留解包目录`);
 }
 
+
+/** 重载握手用的标记文件：onUnload 写，onLoad 认领 */
+function unloadMarkerPath() {
+  return path.join(stateDir(), ".unloading");
+}
+function markUnloading() {
+  try {
+    fs.writeFileSync(unloadMarkerPath(), String(Date.now()));
+  } catch {
+    /* ignore */
+  }
+}
+function isUnloadingMarked() {
+  try {
+    return fs.existsSync(unloadMarkerPath());
+  } catch {
+    return false;
+  }
+}
+function clearUnloadingMark() {
+  try {
+    fs.unlinkSync(unloadMarkerPath());
+  } catch {
+    /* ignore */
+  }
+}
+/**
+ * 加载时调用：若存在刚写入的卸载标记，说明这是「卸载后立刻重载」
+ * （宿主首次对话时会把插件走一遍 unload→load），不是真的关闭。
+ * 认领标记并删掉它，挂起的关闭任务就会自行放弃，现有桌宠实例被复用。
+ */
+function claimReloadMarker() {
+  const file = unloadMarkerPath();
+  let raw;
+  try {
+    raw = fs.readFileSync(file, "utf8");
+  } catch {
+    return;
+  }
+  const at = Number(raw) || 0;
+  clearUnloadingMark();
+  if (Date.now() - at < 5000) log("info", "重载请求：复用现有桌宠实例，不重启");
+  else log("info", "发现上次遗留的卸载标记，已清理");
+}
+
+// 导出给插件宿主
 module.exports = { onLoad, onUnload };
